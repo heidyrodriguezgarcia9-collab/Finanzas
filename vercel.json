@@ -1,0 +1,17 @@
+{
+  "rewrites": [
+    {
+      "source": "/__/auth/:path*",
+      "destination": "https://finanzas-heidy.firebaseapp.com/__/auth/:path*"
+    },
+    {
+      "source": "/__/firebase/init.json",
+      "destination": "https://finanzas-heidy.firebaseapp.com/__/firebase/init.json"
+    }
+  ],
+  "git": {
+    "deploymentEnabled": {
+      "fix/ios-google-auth": false
+    }
+  }
+}
