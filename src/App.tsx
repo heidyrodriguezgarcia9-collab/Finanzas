@@ -61,13 +61,18 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   onAuthStateChanged,
   signOut,
 } from 'firebase/auth'
+import { googleAuthError, prefersRedirect, resolveAuthDomain } from './authFlow'
 
+const authDomain = resolveAuthDomain(window.location.hostname, import.meta.env.VITE_FIREBASE_AUTH_DOMAIN)
+const sameOriginAuth = authDomain === window.location.hostname
 const firebaseConfig = {
   apiKey: 'AIzaSyDtoio2DIS0beCzrtrTsEWVEiqWMelga-c',
-  authDomain: 'finanzas-heidy.firebaseapp.com',
+  authDomain,
   projectId: 'finanzas-heidy',
   storageBucket: 'finanzas-heidy.firebasestorage.app',
   messagingSenderId: '565247949119',
@@ -78,6 +83,33 @@ const firebaseApp = initializeApp(firebaseConfig)
 const db = getFirestore(firebaseApp)
 const auth = getAuth(firebaseApp)
 const provider = new GoogleAuthProvider()
+const SESSION_TIMEOUT = 1000 * 60 * 60 * 24 * 7
+
+// React StrictMode can mount twice; finish the redirect and session check once.
+let authStartupPromise: Promise<unknown> | undefined
+function initializeAuthSession() {
+  if (!authStartupPromise) {
+    authStartupPromise = (async () => {
+      let redirectUser = null
+      let redirectError = null
+      try {
+        if (sameOriginAuth) redirectUser = (await getRedirectResult(auth))?.user ?? null
+      } catch (error) {
+        redirectError = error
+      }
+      await auth.authStateReady()
+      const lastLogin = localStorage.getItem('finanzas-last-login')
+      if (redirectUser) {
+        localStorage.setItem('finanzas-last-login', String(Date.now()))
+      } else if (auth.currentUser && lastLogin && Date.now() - Number(lastLogin) > SESSION_TIMEOUT) {
+        await signOut(auth)
+        localStorage.removeItem('finanzas-last-login')
+      }
+      return redirectError
+    })()
+  }
+  return authStartupPromise
+}
 
 export default function FinanzasHeidy() {
   const money = (value?: number | string) => Number(String(value || 0)).toLocaleString()
@@ -98,6 +130,30 @@ export default function FinanzasHeidy() {
   const [selectedMonth, setSelectedMonth] = useState(currentMonth)
   const [user, setUser] = useState<any>(null)
   const [loadingCloud, setLoadingCloud] = useState(true)
+  const [authPending, setAuthPending] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const authPendingRef = useRef(false)
+
+  const loginWithGoogle = async (forceRedirect = false) => {
+    if (authPendingRef.current) return
+    authPendingRef.current = true
+    setAuthPending(true)
+    setAuthError('')
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true
+
+    try {
+      if (sameOriginAuth && (forceRedirect || prefersRedirect(sameOriginAuth, navigator.userAgent, navigator.maxTouchPoints, isStandalone))) {
+        await signInWithRedirect(auth, provider)
+      } else {
+        await signInWithPopup(auth, provider)
+      }
+    } catch (error) {
+      setAuthError(googleAuthError(error, sameOriginAuth))
+    } finally {
+      authPendingRef.current = false
+      setAuthPending(false)
+    }
+  }
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false)
   const [cloudInitialized, setCloudInitialized] = useState(false)
   const syncingRef = useRef(false)
@@ -107,7 +163,6 @@ export default function FinanzasHeidy() {
     () => localStorage.getItem('finanzas-shared-id') || ''
   )
   const [partnerInput, setPartnerInput] = useState('')
-  const SESSION_TIMEOUT = 1000 * 60 * 60 * 24 * 7
 
   const [accounts, setAccounts] = useState<Account[]>([])
   const [goals, setGoals] = useState<Goal[]>([])
@@ -242,27 +297,37 @@ export default function FinanzasHeidy() {
   }, [selectedMonth])
 
   useEffect(() => {
-    const lastLogin = localStorage.getItem('finanzas-last-login')
+    let active = true
+    let unsubscribe: (() => void) | undefined
 
-    if (lastLogin) {
-      const expired = Date.now() - Number(lastLogin) > SESSION_TIMEOUT
+    initializeAuthSession()
+      .then((redirectError) => {
+        if (!active) return
+        if (redirectError) setAuthError(googleAuthError(redirectError, sameOriginAuth))
+        unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+          if (!active) return
+          setUser(firebaseUser)
+          if (firebaseUser) {
+            localStorage.setItem('finanzas-last-login', String(Date.now()))
+            setAuthError('')
+          }
+          setLoadingCloud(false)
+        }, (error) => {
+          if (!active) return
+          setAuthError(googleAuthError(error, sameOriginAuth))
+          setLoadingCloud(false)
+        })
+      })
+      .catch((error) => {
+        if (!active) return
+        setAuthError(googleAuthError(error, sameOriginAuth))
+        setLoadingCloud(false)
+      })
 
-      if (expired) {
-        signOut(auth)
-        localStorage.removeItem('finanzas-last-login')
-      }
+    return () => {
+      active = false
+      unsubscribe?.()
     }
-
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser)
-
-      if (firebaseUser) {
-        localStorage.setItem('finanzas-last-login', String(Date.now()))
-      }
-      setLoadingCloud(false)
-    })
-
-    return () => unsubscribe()
   }, [])
 
   useEffect(() => {
@@ -954,7 +1019,15 @@ export default function FinanzasHeidy() {
     setShowExpenseModal(false)
   }
 
-  if (!loadingCloud && !user) {
+  if (loadingCloud) {
+    return (
+      <div className="min-h-screen bg-[#050816] text-white flex items-center justify-center p-6">
+        <p role="status" className="text-white/70 font-bold">Comprobando tu sesión…</p>
+      </div>
+    )
+  }
+
+  if (!user) {
     return (
       <div className="min-h-screen bg-[#050816] text-white flex items-center justify-center p-6 bg-[radial-gradient(circle_at_top,rgba(6,182,212,0.12),transparent_35%)]">
         <div className="w-full max-w-md rounded-[36px] bg-white/[0.04] border border-white/10 p-8 backdrop-blur-xl relative overflow-hidden">
@@ -985,11 +1058,26 @@ export default function FinanzasHeidy() {
             </div>
 
             <button
-              onClick={() => signInWithPopup(auth, provider)}
-              className="w-full mt-8 rounded-[24px] bg-gradient-to-r from-cyan-400 to-blue-500 py-5 text-black font-black text-lg hover:scale-[1.02] transition-all duration-300 shadow-2xl shadow-cyan-500/20"
+              onClick={() => loginWithGoogle()}
+              disabled={authPending}
+              className="w-full mt-8 rounded-[24px] bg-gradient-to-r from-cyan-400 to-blue-500 py-5 text-black font-black text-lg hover:scale-[1.02] transition-all duration-300 shadow-2xl shadow-cyan-500/20 disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              Continuar con Google
+              {authPending ? 'Conectando con Google…' : 'Continuar con Google'}
             </button>
+
+            {authError && (
+              <p role="alert" className="mt-4 text-sm text-red-300">{authError}</p>
+            )}
+
+            {sameOriginAuth && authError && (
+              <button
+                onClick={() => loginWithGoogle(true)}
+                disabled={authPending}
+                className="mt-4 w-full rounded-2xl border border-white/20 p-3 text-sm font-bold text-white disabled:opacity-60"
+              >
+                Entrar sin ventana emergente
+              </button>
+            )}
 
             <div className="mt-6 flex items-center justify-center gap-3 text-white/40 text-sm flex-wrap">
               <span className="px-3 py-1 rounded-full bg-white/5 border border-white/10">
@@ -1127,10 +1215,11 @@ export default function FinanzasHeidy() {
               </button>
             ) : (
               <button
-                onClick={() => signInWithPopup(auth, provider)}
+                onClick={() => loginWithGoogle()}
+                disabled={authPending}
                 className="shrink-0 px-2.5 sm:px-5 py-2 sm:py-3 rounded-[18px] bg-gradient-to-r from-cyan-400 to-blue-500 text-black font-black text-[11px] sm:text-base whitespace-nowrap"
               >
-                Login Google
+                {authPending ? 'Conectando…' : 'Login Google'}
               </button>
             )}
           </div>
